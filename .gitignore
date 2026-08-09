@@ -1,0 +1,20 @@
+[build]
+build-dir = build/
+backend = setuptools
+
+[files]
+include = [
+    "rustdesk_mcp/**",
+    "pyproject.toml",
+    "requirements.txt",
+    "README.md",
+    "LICENSE",
+]
+exclude = [
+    ".git/**",
+    "__pycache__/**",
+    "*.pyc",
+]
+
+[tool:pylint]
+disable = C0114,C0115,C0116
