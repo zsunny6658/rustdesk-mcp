@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""RustDesk MCP Server — stdio transport, rustdesk-api REST client backend."""
+"""RustDesk MCP Server — stdio transport.
+Backend: lejianwen rustdesk-api (device mgmt) + SSH (remote control)."""
 
 import os
 import json
@@ -7,29 +8,26 @@ import uuid
 import base64
 import asyncio
 import requests
+import subprocess
+import paramiko
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-# ──────────────────────────────────────────────
-# 1. Configuration
-# ──────────────────────────────────────────────
-
+# ── Config ──────────────────────────────────────────
 class Config:
-    base_url = os.getenv("RUSTDESK_API_BASE_URL", "http://127.0.0.1:21114").rstrip("/")
-    username = os.getenv("RUSTDESK_API_USERNAME", "default")
-    password = os.getenv("RUSTDESK_API_PASSWORD", "default")
-    timeout = int(os.getenv("RUSTDESK_TIMEOUT", "30"))
-    screenshot_dir = Path(os.getenv("RUSTDESK_SCREENSHOT_DIR", "/tmp/rustdesk-mcp"))
+    api_base   = os.getenv("RUSTDESK_API_BASE_URL", "http://127.0.0.1:21114").rstrip("/")
+    api_user   = os.getenv("RUSTDESK_API_USERNAME", "admin")
+    api_pass   = os.getenv("RUSTDESK_API_PASSWORD", "rustdesk-admin-2026")
+    timeout    = int(os.getenv("RUSTDESK_TIMEOUT", "30"))
+    ssh_timeout = int(os.getenv("RUSTDESK_SSH_TIMEOUT", "60"))
+    ssh_key    = os.getenv("RUSTDESK_SSH_KEY", "") or None
+    devices    = {}  # device_id → {host, port, user, password, key}
 
 cfg = Config()
 
-
-# ──────────────────────────────────────────────
-# 2. rustdesk-api REST client
-# ──────────────────────────────────────────────
-
-class RDClient:
+# ── API Client ──────────────────────────────────────
+class APIClient:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.token = None
@@ -41,393 +39,400 @@ class RDClient:
         if self.token:
             return self.token
         resp = self.session.post(
-            f"{self.cfg.base_url}/api/user/login",
-            data=json.dumps({"username": self.cfg.username, "password": self.cfg.password}),
+            f"{self.cfg.api_base}/api/admin/login",
+            data=json.dumps({"username": self.cfg.api_user, "password": self.cfg.api_pass}),
         )
         resp.raise_for_status()
         data = resp.json()
-        self.token = data.get("data", {}).get("token") or data.get("token")
+        self.token = data.get("data", {}).get("token")
         if not self.token:
-            raise RuntimeError(f"Login failed, no token in response: {data}")
-        self.session.headers["Authorization"] = f"Bearer {self.token}"
+            raise RuntimeError(f"Login failed: {data}")
+        self.session.headers["api-token"] = self.token
         return self.token
 
-    def _authed(self):
-        if not self.token:
-            self._login()
-
     def _get(self, path, params=None):
-        self._authed()
-        resp = self.session.get(f"{self.cfg.base_url}{path}", params=params)
-        resp.raise_for_status()
-        return resp.json()
+        self._login()
+        r = self.session.get(f"{self.cfg.api_base}{path}", params=params)
+        r.raise_for_status()
+        return r.json()
 
-    def _post(self, path, data=None, params=None):
-        self._authed()
-        resp = self.session.post(
-            f"{self.cfg.base_url}{path}", params=params, data=json.dumps(data or {})
-        )
-        resp.raise_for_status()
-        return resp.json()
+    def _post(self, path, data=None):
+        self._login()
+        r = self.session.post(f"{self.cfg.api_base}{path}", json=data or {})
+        r.raise_for_status()
+        return r.json()
 
-    def _delete(self, path):
-        self._authed()
-        resp = self.session.delete(f"{self.cfg.base_url}{path}")
-        resp.raise_for_status()
-        return resp.json()
-
-    # ── device APIs
+    # 设备管理
     def device_list(self):
-        return self._get("/api/user/device/0/20")
+        return self._get("/api/admin/peer/list")
 
-    def device_online(self, device_id: str):
-        return self._get(f"/api/user/device/detail?deviceId={device_id}")
+    def device_group(self, row_id: int, group_id: int):
+        return self._post("/api/admin/peer/update", {"row_id": row_id, "group_id": group_id})
 
-    def device_info(self, device_id: str):
-        return self._get(f"/api/user/device/detail?deviceId={device_id}")
+    def device_delete(self, row_id: int):
+        return self._post("/api/admin/peer/delete", {"row_id": row_id})
 
-    def device_shell(self, device_id: str, command: str):
-        return self._post(f"/api/user/device/{device_id}/execute", data={"command": command})
+    def group_list(self):
+        return self._get("/api/admin/group/list")
 
-    def file_list(self, device_id: str, path: str):
-        return self._post(f"/api/user/device/{device_id}/file", data={"path": path})
+    def config_server(self):
+        return self._get("/api/admin/config/server")
 
-    def file_upload(self, device_id: str, local_path: str, remote_path: str):
-        local = Path(local_path)
-        if not local.exists():
-            raise FileNotFoundError(f"Local file not found: {local_path}")
-        self._authed()
-        with open(local, "rb") as f:
-            files = {"file": (local.name, f, "application/octet-stream")}
-            resp = self.session.post(
-                f"{self.cfg.base_url}/api/user/device/{device_id}/file/upload",
-                files=files, data={"remotePath": remote_path},
-            )
-            resp.raise_for_status()
-            return resp.json()
+# ── SSH Remote Controller ───────────────────────────
+class SSHController:
+    def __init__(self, host, port=22, user=None, password=None, key_file=None, timeout=60):
+        self.client = paramiko.SSHClient()
+        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        self.client.connect(host, port=port, username=user,
+                           password=password, key_filename=key_file, timeout=timeout)
 
-    def file_download(self, device_id: str, remote_path: str, local_path: str = None):
-        self._authed()
-        resp = self.session.get(
-            f"{self.cfg.base_url}/api/user/device/{device_id}/file/download",
-            params={"path": remote_path},
-        )
-        resp.raise_for_status()
-        content = resp.content
+    def execute(self, command: str, timeout: int = 30):
+        stdin, stdout, stderr = self.client.exec_command(command, timeout=timeout)
+        return {
+            "stdout": stdout.read().decode("utf-8", errors="replace"),
+            "stderr": stderr.read().decode("utf-8", errors="replace"),
+            "exit_code": stdout.channel.recv_exit_status(),
+        }
+
+    def file_list(self, path: str):
+        sftp = self.client.open_sftp()
+        items = []
+        for entry in sftp.listdir_attr(path):
+            items.append({
+                "name": entry.filename,
+                "size": entry.st_size,
+                "is_dir": entry.st_mode & 0o40000 != 0,
+                "mtime": int(entry.st_mtime),
+            })
+        sftp.close()
+        return items
+
+    def upload(self, local_path: str, remote_path: str):
+        sftp = self.client.open_sftp()
+        sftp.put(local_path, remote_path)
+        sftp.close()
+        return {"ok": True, "remote": remote_path}
+
+    def download(self, remote_path: str, local_path: str = None):
+        sftp = self.client.open_sftp()
+        buf = sftp.file(remote_path, "rb")
+        content = buf.read()
+        buf.close()
+        sftp.close()
         if local_path:
             Path(local_path).write_bytes(content)
             return {"saved": local_path, "size": len(content)}
         return {"content_base64": base64.b64encode(content).decode(), "size": len(content)}
 
-    def file_delete(self, device_id: str, remote_path: str):
-        return self._post(f"/api/user/device/{device_id}/file/delete", data={"path": remote_path})
+    def delete_file(self, remote_path: str):
+        sftp = self.client.open_sftp()
+        sftp.remove(remote_path)
+        sftp.close()
+        return {"ok": True}
 
-    def device_restart(self, device_id: str):
-        return self._post(f"/api/user/device/{device_id}/power", data={"action": "restart"})
+    def close(self):
+        self.client.close()
 
-    def device_shutdown(self, device_id: str):
-        return self._post(f"/api/user/device/{device_id}/power", data={"action": "shutdown"})
-
-    def device_lock(self, device_id: str):
-        return self._post(f"/api/user/device/{device_id}/power", data={"action": "lock"})
-
-    def device_screenshot(self, device_id: str):
-        self.cfg.screenshot_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = f"screenshot_{device_id}_{uuid.uuid4().hex[:8]}.png"
-        remote_path = f"/tmp/{safe_name}"
-        cmd = (
-            "screencapture -x /tmp/screenshot.png 2>/dev/null || "
-            "scrot /tmp/screenshot.png 2>/dev/null || "
-            "import -window root /tmp/screenshot.png 2>/dev/null || "
-            "maim -f /tmp/screenshot.png 2>/dev/null || "
-            "gnome-screenshot -f /tmp/screenshot.png 2>/dev/null"
-        )
-        self.device_shell(device_id, cmd)
-        return self.file_download(device_id, "/tmp/screenshot.png")
-
-    def device_keypress(self, device_id: str, keys: str):
-        return self.device_shell(device_id, f"xdotool key '{keys}'")
-
-    def device_mouse_move(self, device_id: str, x: int, y: int):
-        return self.device_shell(device_id, f"xdotool mousemove {x} {y}")
-
-    def device_mouse_click(self, device_id: str, x: int, y: int):
-        return self.device_shell(device_id, f"xdotool mousemove {x} {y} click 1")
+# ── Device registry ─────────────────────────────────
+# devices.csv: device_id,host,port,user,password
+_DEVICE_FILE = Path(os.getenv("RUSTDESK_DEVICES_CSV", "/vol3/1000/app/rustdesk-mcp/devices.csv"))
+_devices = {}
 
 
-# ──────────────────────────────────────────────
-# 3. MCP stdio server
-# ──────────────────────────────────────────────
+def _load_devices():
+    global _devices
+    if _DEVICE_FILE.exists():
+        for line in _DEVICE_FILE.read_text().strip().split("\n"):
+            parts = line.split(",")
+            if len(parts) >= 2:
+                _devices[parts[0].strip()] = {
+                    "host": parts[1].strip(),
+                    "port": int(parts[2].strip()) if len(parts) > 2 and parts[2].strip() else 22,
+                    "user": parts[3].strip() if len(parts) > 3 else "",
+                    "password": parts[4].strip() if len(parts) > 4 else "",
+                }
+    return _devices
 
-_rd = None
+
+def _ssh_target(device_id: str):
+    devs = _load_devices()
+    dev = devs.get(device_id)
+    if not dev:
+        # 如果没有 CSV 映射，尝试用 device_id 做 SSH host
+        raise KeyError(f"Unknown device_id={device_id}; add it to {DEVICE_FILE if False else str(_DEVICE_FILE)}")
+    return SSHController(dev["host"], port=dev["port"], user=dev["user"],
+                        password=dev["password"], key_file=cfg.ssh_key, timeout=cfg.ssh_timeout)
 
 
-def _get_client():
-    global _rd
-    if _rd is None:
-        _rd = RDClient(cfg)
-    return _rd
+# ── Global clients ──────────────────────────────────
+_api = None
+_ssh_cache = {}
 
 
+def _get_api():
+    global _api
+    if _api is None:
+        _api = APIClient(cfg)
+    return _api
+
+
+# ── MCP tools ───────────────────────────────────────
 TOOL_DEFS = [
+    # 设备管理（HTTP API）
     {
         "name": "rd_device_list",
-        "description": "List all registered RustDesk devices and their basic info.",
+        "description": "List all registered RustDesk devices (managed by lejianwen API).",
         "input_schema": {"type": "object", "properties": {}, "required": []},
     },
     {
-        "name": "rd_device_info",
-        "description": "Get detailed info for a specific device (OS, version, last seen, etc).",
-        "input_schema": {
-            "type": "object",
-            "properties": {"device_id": {"type": "string", "description": "RustDesk device ID (e.g. 'abc12345')"}},
-            "required": ["device_id"],
-        },
+        "name": "rd_device_group_list",
+        "description": "List device groups.",
+        "input_schema": {"type": "object", "properties": {}, "required": []},
     },
     {
-        "name": "rd_device_online",
-        "description": "Check whether a specific device is currently online/connected.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"device_id": {"type": "string", "description": "RustDesk device ID"}},
-            "required": ["device_id"],
-        },
-    },
-    {
-        "name": "rd_device_shell",
-        "description": "Execute a shell command on a remote device. Returns command output.",
+        "name": "rd_device_group",
+        "description": "Move a device to a group.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "command": {"type": "string", "description": "Shell command to execute"},
+                "row_id": {"type": "integer", "description": "Device row_id from device_list"},
+                "group_id": {"type": "integer", "description": "Target group id"},
+            },
+            "required": ["row_id", "group_id"],
+        },
+    },
+    {
+        "name": "rd_device_delete",
+        "description": "Remove a device from the server (admin only).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "row_id": {"type": "integer", "description": "Device row_id"},
+            },
+            "required": ["row_id"],
+        },
+    },
+    # SSH 远程控制
+    {
+        "name": "rd_execute",
+        "description": "Execute a shell command on a remote device via SSH.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "device_id": {"type": "string", "description": "Device hostname or IP"},
+                "command": {"type": "string", "description": "Shell command"},
+                "user": {"type": "string", "description": "SSH username (optional)"},
+                "password": {"type": "string", "description": "SSH password (optional)"},
+                "port": {"type": "integer", "description": "SSH port (default 22)"},
             },
             "required": ["device_id", "command"],
         },
     },
     {
-        "name": "rd_device_screenshot",
-        "description": "Take a screenshot of the remote device screen. Returns base64-encoded PNG.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"device_id": {"type": "string", "description": "RustDesk device ID"}},
-            "required": ["device_id"],
-        },
-    },
-    {
-        "name": "rd_device_file_list",
-        "description": "List files in a directory on the remote device.",
+        "name": "rd_file_list",
+        "description": "List files in a directory on a remote device via SSH/SFTP.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "path": {"type": "string", "description": "Directory path on remote device (default: /home/user)"},
+                "device_id": {"type": "string", "description": "Device hostname or IP"},
+                "path": {"type": "string", "description": "Remote directory path"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
             },
-            "required": ["device_id"],
+            "required": ["device_id", "path"],
         },
     },
     {
-        "name": "rd_device_file_upload",
-        "description": "Upload a file from local machine to the remote device.",
+        "name": "rd_file_upload",
+        "description": "Upload a local file to a remote device via SFTP.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "local_path": {"type": "string", "description": "Path to file on local machine"},
-                "remote_path": {"type": "string", "description": "Destination path on remote device"},
+                "device_id": {"type": "string"}, "local_path": {"type": "string"},
+                "remote_path": {"type": "string"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
             },
             "required": ["device_id", "local_path", "remote_path"],
         },
     },
     {
-        "name": "rd_device_file_download",
-        "description": "Download a file from the remote device. Returns base64 content.",
+        "name": "rd_file_download",
+        "description": "Download a file from a remote device via SFTP. Returns base64 content.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "remote_path": {"type": "string", "description": "File path on remote device"},
-                "local_path": {"type": "string", "description": "Optional: save to local path instead"},
+                "device_id": {"type": "string"}, "remote_path": {"type": "string"},
+                "local_path": {"type": "string", "description": "Optional: save to local path"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
             },
             "required": ["device_id", "remote_path"],
         },
     },
     {
-        "name": "rd_device_file_delete",
-        "description": "Delete a file on the remote device.",
+        "name": "rd_file_delete",
+        "description": "Delete a file on a remote device via SFTP.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "remote_path": {"type": "string", "description": "File path on remote device to delete"},
+                "device_id": {"type": "string"}, "remote_path": {"type": "string"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
             },
             "required": ["device_id", "remote_path"],
         },
     },
     {
-        "name": "rd_device_restart",
-        "description": "Restart the remote device. Requires power control permission.",
+        "name": "rd_screenshot",
+        "description": "Take a screenshot on a remote device (Linux only). Returns base64 PNG.",
         "input_schema": {
             "type": "object",
-            "properties": {"device_id": {"type": "string", "description": "RustDesk device ID"}},
+            "properties": {
+                "device_id": {"type": "string"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
+            },
             "required": ["device_id"],
         },
     },
     {
-        "name": "rd_device_shutdown",
-        "description": "Shutdown the remote device. Requires power control permission.",
+        "name": "rd_restart",
+        "description": "Restart a remote device via SSH.",
         "input_schema": {
             "type": "object",
-            "properties": {"device_id": {"type": "string", "description": "RustDesk device ID"}},
+            "properties": {
+                "device_id": {"type": "string"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
+            },
             "required": ["device_id"],
         },
     },
     {
-        "name": "rd_device_lock",
-        "description": "Lock the remote device screen.",
+        "name": "rd_shutdown",
+        "description": "Shutdown a remote device via SSH.",
         "input_schema": {
             "type": "object",
-            "properties": {"device_id": {"type": "string", "description": "RustDesk device ID"}},
+            "properties": {
+                "device_id": {"type": "string"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
+            },
             "required": ["device_id"],
         },
     },
     {
-        "name": "rd_device_keypress",
-        "description": "Send keystrokes to the remote device via xdotool (Linux only).",
+        "name": "rd_lock",
+        "description": "Lock a remote device screen (Linux only).",
         "input_schema": {
             "type": "object",
             "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "keys": {"type": "string", "description": "Keys to press, e.g. 'Hello\\n' or 'ctrl+c'"},
+                "device_id": {"type": "string"},
+                "user": {"type": "string"}, "password": {"type": "string"}, "port": {"type": "integer"},
             },
-            "required": ["device_id", "keys"],
-        },
-    },
-    {
-        "name": "rd_device_mouse_move",
-        "description": "Move mouse cursor on the remote device (Linux only, requires xdotool).",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "x": {"type": "integer", "description": "X coordinate"},
-                "y": {"type": "integer", "description": "Y coordinate"},
-            },
-            "required": ["device_id", "x", "y"],
-        },
-    },
-    {
-        "name": "rd_device_mouse_click",
-        "description": "Move mouse and click on the remote device (Linux only, requires xdotool).",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "device_id": {"type": "string", "description": "RustDesk device ID"},
-                "x": {"type": "integer", "description": "X coordinate"},
-                "y": {"type": "integer", "description": "Y coordinate"},
-            },
-            "required": ["device_id", "x", "y"],
+            "required": ["device_id"],
         },
     },
 ]
 
 
-def _dispatch(name: str, params: dict):
-    client = _get_client()
+def _get_ssh(params):
+    """Create or reuse SSH connection keyed by device_id+user+port."""
+    key = f"{params.get('device_id')}:{params.get('port', 22)}:{params.get('user', '')}"
+    if key not in _ssh_cache or not _ssh_cache[key].client.get_transport().is_active():
+        _ssh_cache[key] = SSHController(
+            host=params["device_id"],
+            port=params.get("port", 22),
+            user=params.get("user"),
+            password=params.get("password"),
+            key_file=cfg.ssh_key,
+            timeout=cfg.ssh_timeout,
+        )
+    return _ssh_cache[key]
+
+
+def _dispatch(name, params):
     if name == "rd_device_list":
-        return client.device_list()
-    if name == "rd_device_info":
-        return client.device_info(params["device_id"])
-    if name == "rd_device_online":
-        return client.device_online(params["device_id"])
-    if name == "rd_device_shell":
-        return client.device_shell(params["device_id"], params["command"])
-    if name == "rd_device_screenshot":
-        return client.device_screenshot(params["device_id"])
-    if name == "rd_device_file_list":
-        return client.file_list(params["device_id"], params.get("path", "/home/user"))
-    if name == "rd_device_file_upload":
-        return client.file_upload(params["device_id"], params["local_path"], params["remote_path"])
-    if name == "rd_device_file_download":
-        local = params.get("local_path")
-        return client.file_download(params["device_id"], params["remote_path"], local)
-    if name == "rd_device_file_delete":
-        return client.file_delete(params["device_id"], params["remote_path"])
-    if name == "rd_device_restart":
-        return client.device_restart(params["device_id"])
-    if name == "rd_device_shutdown":
-        return client.device_shutdown(params["device_id"])
-    if name == "rd_device_lock":
-        return client.device_lock(params["device_id"])
-    if name == "rd_device_keypress":
-        return client.device_keypress(params["device_id"], params["keys"])
-    if name == "rd_device_mouse_move":
-        return client.device_mouse_move(params["device_id"], params["x"], params["y"])
-    if name == "rd_device_mouse_click":
-        return client.device_mouse_click(params["device_id"], params["x"], params["y"])
-    raise KeyError(f"Unknown tool: {name}")
+        return _get_api().device_list()
+    if name == "rd_device_group_list":
+        return _get_api().group_list()
+    if name == "rd_device_group":
+        return _get_api().device_group(params["row_id"], params["group_id"])
+    if name == "rd_device_delete":
+        return _get_api().device_delete(params["row_id"])
+
+    ssh = _get_ssh(params)
+    try:
+        if name == "rd_execute":
+            return ssh.execute(params["command"], timeout=params.get("timeout", cfg.ssh_timeout))
+        if name == "rd_file_list":
+            return ssh.file_list(params["path"])
+        if name == "rd_file_upload":
+            return ssh.upload(params["local_path"], params["remote_path"])
+        if name == "rd_file_download":
+            return ssh.download(params["remote_path"], params.get("local_path"))
+        if name == "rd_file_delete":
+            return ssh.delete_file(params["remote_path"])
+        if name == "rd_screenshot":
+            r = ssh.execute("screencapture -x /tmp/rd_screenshot.png 2>/dev/null || import -window root /tmp/rd_screenshot.png 2>/dev/null || echo 'NO_SCREENSHOT_TOOL'")
+            if r["stdout"].strip() != "NO_SCREENSHOT_TOOL":
+                return ssh.download("/tmp/rd_screenshot.png")
+            return r
+        if name == "rd_restart":
+            return ssh.execute("sudo shutdown -r now || shutdown -r now", timeout=5)
+        if name == "rd_shutdown":
+            return ssh.execute("sudo shutdown -h now || shutdown -h now", timeout=5)
+        if name == "rd_lock":
+            return ssh.execute("xdg-screensaver lock || vlock -a || loginctl lock-sessions", timeout=10)
+        raise KeyError(f"Unknown: {name}")
+    finally:
+        ssh.close()
 
 
-def _json_rpc_response(msg_id, result=None, error=None):
+# ── MCP stdio transport ─────────────────────────────
+def _json_rpc(msg_id, result=None, error=None):
     return {"jsonrpc": "2.0", "id": msg_id, "result": result, "error": error}
 
 
-def _write_json(obj):
+def _write(obj):
     print(json.dumps(obj), flush=True)
 
 
 async def _run():
-    """MCP stdio transport: read JSON-RPC from stdin, write to stdout."""
-    _get_client()  # pre-login
-
+    _get_api()  # pre-login
     import sys
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
+    for raw in sys.stdin:
+        line = raw.strip()
         if not line:
             continue
         try:
             msg = json.loads(line)
         except json.JSONDecodeError as e:
-            _write_json(_json_rpc_response(None, error={"code": -32700, "message": str(e)}))
+            _write(_json_rpc(None, error={"code": -32700, "message": str(e)}))
             continue
 
-        msg_id = msg.get("id")
-        method = msg.get("method")
+        mid = msg.get("id")
+        method = msg.get("method", "")
         params = msg.get("params", {})
 
         if method == "initialize":
-            _write_json(_json_rpc_response(msg_id, result={
+            _write(_json_rpc(mid, result={
                 "serverInfo": {"name": "rustdesk-mcp", "version": __version__},
                 "capabilities": {"tools": {"listChanged": True}},
             }))
         elif method == "tools/list":
-            _write_json(_json_rpc_response(msg_id, result={"tools": TOOL_DEFS}))
+            _write(_json_rpc(mid, result={"tools": TOOL_DEFS}))
         elif method == "tools/call":
-            tool_name = params.get("name", "")
-            arguments = params.get("arguments", {})
             try:
-                result = _dispatch(tool_name, arguments)
-                _write_json(_json_rpc_response(msg_id, result=result))
+                _write(_json_rpc(mid, result=_dispatch(params.get("name", ""), params.get("arguments", {}))))
             except Exception as e:
-                _write_json(_json_rpc_response(
-                    msg_id,
-                    error={"code": -32000, "message": f"{type(e).__name__}: {e}"},
-                ))
+                _write(_json_rpc(mid, error={"code": -32000, "message": f"{type(e).__name__}: {e}"}))
         elif method == "ping":
-            _write_json(_json_rpc_response(msg_id, result=None))
+            _write(_json_rpc(mid, result=None))
         else:
-            _write_json(_json_rpc_response(msg_id, error={"code": -32601, "message": f"Unknown method: {method}"}))
+            _write(_json_rpc(mid, error={"code": -32601, "message": f"Unknown: {method}"}))
 
 
 def main():
     import sys
     if len(sys.argv) > 1 and sys.argv[1] == "list":
         for t in TOOL_DEFS:
-            print(f"{t['name']:35s} {t['description'][:80]}")
+            print(f"{t['name']:25s} {t['description'][:80]}")
         return
-    global __version__
-    import rustdesk_mcp
-    __version__ = getattr(rustdesk_mcp, "__version__", "0.1.0")
     asyncio.run(_run())
 
 

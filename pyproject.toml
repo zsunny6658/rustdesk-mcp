@@ -1,6 +1,6 @@
 [project]
 name = "rustdesk-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server for AI agents to control remote machines via RustDesk"
 requires-python = ">=3.8"
 license = {text = "MIT"}
